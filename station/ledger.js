@@ -3,7 +3,10 @@ import { createHash } from 'node:crypto';
 import { code, integer, text, choice, object, conflict, requireFact, notFound, roles } from '../freight/terms.js';
 import { register, revise, recordScan, declarationSummary } from '../freight/declarations.js';
 import { decideDeclaration, inspectParcel, readiness } from '../freight/checkpoint.js';
-import { allocate, release, dispatch, frozenHandoff, flightUsage, flightCatalog } from '../freight/ramp.js';
+import {
+  allocate, release, transfer, dispatch, frozenHandoff, flightUsage, dispatchedUsage, flightOverage,
+  retentionCovers, flightView, flightById, flightCatalog, adjustedLimits, retentionScope
+} from '../freight/ramp.js';
 
 const tables = String.raw`
   PRAGMA foreign_keys = ON;
@@ -29,12 +32,29 @@ const tables = String.raw`
     flight TEXT NOT NULL, json TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS flight_receipts ON receipts(flight, receipt);
+  CREATE TABLE IF NOT EXISTS flight_limits (
+    flight TEXT PRIMARY KEY, allowance INTEGER NOT NULL, controlled_allowance INTEGER NOT NULL,
+    retention_grams INTEGER, retention_controlled_grams INTEGER, retention_reason TEXT,
+    version INTEGER NOT NULL, stamp TEXT
+  );
+  CREATE TABLE IF NOT EXISTS flight_events (
+    seq INTEGER PRIMARY KEY, request TEXT NOT NULL UNIQUE, digest TEXT NOT NULL,
+    flight TEXT NOT NULL, version INTEGER NOT NULL, role TEXT NOT NULL,
+    action TEXT NOT NULL, stamp TEXT NOT NULL, response TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS flight_event_log ON flight_events(flight, seq DESC);
+  CREATE TABLE IF NOT EXISTS flight_event_facts (
+    seq INTEGER PRIMARY KEY REFERENCES flight_events(seq), input TEXT NOT NULL
+  );
 `;
 
 const permits = {
   register: 'warehouse', revise: 'warehouse', scan: 'warehouse',
-  decide: 'customs', inspect: 'security', allocate: 'ramp', release: 'ramp', dispatch: 'ramp'
+  decide: 'customs', inspect: 'security', allocate: 'ramp', release: 'ramp',
+  transfer: 'ramp', dispatch: 'ramp', adjust: 'ramp', retain: 'ramp'
 };
+
+const flightActions = new Set(['adjust', 'retain']);
 
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
@@ -58,6 +78,7 @@ export function summary(parcel, version) {
     stage: parcel.stage,
     waiting,
     allocation: parcel.allocation?.flight ?? null,
+    reassigned: Boolean(parcel.allocation?.reassignments?.length),
     receipt: parcel.dispatch?.receipt ?? null,
     discrepancyCount: parcel.scan?.discrepancies.length ?? 0,
     pendingLines: load.pendingLines,
@@ -66,13 +87,20 @@ export function summary(parcel, version) {
 }
 
 function validateCommand(input) {
-  object(input, '操作', ['request', 'parcel', 'version', 'role', 'action', 'data']);
+  requireFact(input && typeof input === 'object' && !Array.isArray(input),
+    'INVALID_RECORD', '操作需要对象');
+  const action = choice(input.action, '操作类型', Object.keys(permits));
+  const flightScoped = flightActions.has(action);
+  const required = flightScoped
+    ? ['request', 'flight', 'version', 'role', 'action', 'data']
+    : ['request', 'parcel', 'version', 'role', 'action', 'data'];
+  object(input, '操作', required);
   code(input.request, '请求号');
-  code(input.parcel, '货箱');
+  if (flightScoped) code(input.flight, '航班');
+  else code(input.parcel, '货箱');
   choice(input.role, '岗位', Object.keys(roles));
-  choice(input.action, '操作类型', Object.keys(permits));
   integer(input.version, '工单版本', 0, Number.MAX_SAFE_INTEGER);
-  requireFact(input.role === permits[input.action], 'WRONG_ROLE', '该岗位不能提交这项操作');
+  requireFact(input.role === permits[action], 'WRONG_ROLE', '该岗位不能提交这项操作');
   return input;
 }
 
@@ -80,6 +108,11 @@ export class Ledger {
   constructor(path, clock = () => new Date()) {
     this.database = new DatabaseSync(path);
     this.database.exec(tables);
+    const seed = this.database.prepare(`
+      INSERT OR IGNORE INTO flight_limits(flight,allowance,controlled_allowance,version)
+      VALUES (?,?,?,0)
+    `);
+    for (const flight of flightCatalog) seed.run(flight.id, flight.allowance, flight.controlledAllowance);
     this.clock = clock;
   }
 
@@ -100,7 +133,50 @@ export class Ledger {
       .map(row => JSON.parse(row.json));
   }
 
-  decide(current, input, stamp) {
+  limits(flight) {
+    const row = this.database.prepare(`
+      SELECT flight,allowance,controlled_allowance,retention_grams,retention_controlled_grams,
+        retention_reason,version,stamp FROM flight_limits WHERE flight=?
+    `).get(flight);
+    if (!row) throw notFound('航班');
+    return {
+      id: row.flight,
+      allowance: row.allowance,
+      controlledAllowance: row.controlled_allowance,
+      retention: row.retention_grams === null && row.retention_controlled_grams === null
+        ? null
+        : {
+            grams: row.retention_grams ?? 0,
+            controlledGrams: row.retention_controlled_grams ?? 0,
+            reason: row.retention_reason
+          },
+      version: row.version,
+      stamp: row.stamp
+    };
+  }
+
+  flightState(flightId) {
+    const flight = flightById(flightId);
+    const limits = this.limits(flight.id);
+    const parcels = this.flightParcels(flight.id);
+    const usage = flightUsage(parcels);
+    const dispatched = dispatchedUsage(parcels);
+    const overage = flightOverage(usage, limits);
+    const pendingTransfer = overage.grams > 0 || overage.controlledGrams > 0;
+    return {
+      flight,
+      ...limits,
+      parcels,
+      usage,
+      dispatched,
+      overageGrams: overage.grams,
+      overageControlledGrams: overage.controlledGrams,
+      pendingTransfer,
+      retained: retentionCovers(limits, overage)
+    };
+  }
+
+  decide(current, input, stamp, controls) {
     const { action, data, role } = input;
     switch (action) {
       case 'register': return register(input.parcel, data);
@@ -108,14 +184,76 @@ export class Ledger {
       case 'scan': return recordScan(current, data, role);
       case 'decide': return decideDeclaration(current, data, role);
       case 'inspect': return inspectParcel(current, data, role);
-      case 'allocate': return allocate(current, data, this.flightParcels(data?.flight ?? ''));
+      case 'allocate': return allocate(current, data, controls);
       case 'release': return release(current, data);
-      case 'dispatch': return dispatch(current, data, role, stamp);
+      case 'transfer': return transfer(current, data, role, stamp, controls);
+      case 'dispatch': return dispatch(current, data, role, stamp, controls);
     }
   }
 
   execute(command) {
     const input = validateCommand(command);
+    if (flightActions.has(input.action)) return this.executeFlight(input);
+    return this.executeParcel(input);
+  }
+
+  executeFlight(input) {
+    const fingerprint = digest(input);
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const prior = this.database.prepare('SELECT digest,response FROM flight_events WHERE request=?')
+        .get(input.request);
+      if (prior) {
+        conflict(prior.digest === fingerprint, 'REQUEST_REUSED', '请求号已被另一项操作使用');
+        this.database.exec('COMMIT');
+        return { ...JSON.parse(prior.response), replayed: true };
+      }
+      const state = this.flightState(input.flight);
+      conflict(input.version === state.version, 'STALE_FLIGHT', '航班额度已被调整，请刷新后重试',
+        { currentVersion: state.version });
+      const stamp = this.clock().toISOString();
+      let next;
+      if (input.action === 'adjust') {
+        const limits = adjustedLimits(input.data, state.dispatched, state);
+        this.database.prepare(`
+          UPDATE flight_limits SET allowance=?,controlled_allowance=?,version=version+1,stamp=?
+          WHERE flight=?
+        `).run(limits.allowance, limits.controlledAllowance, stamp, state.flight.id);
+        next = { ...state,
+          allowance: limits.allowance,
+          controlledAllowance: limits.controlledAllowance,
+          reason: limits.reason };
+      } else {
+        conflict(state.pendingTransfer, 'NO_OVERAGE', '该航班当前没有超额，无需留置');
+        const scope = retentionScope(input.data, {
+          grams: state.overageGrams, controlledGrams: state.overageControlledGrams
+        });
+        this.database.prepare(`
+          UPDATE flight_limits SET retention_grams=?,retention_controlled_grams=?,retention_reason=?,
+            version=version+1,stamp=? WHERE flight=?
+        `).run(scope.grams, scope.controlledGrams, scope.reason, stamp, state.flight.id);
+        next = { ...state,
+          retention: { grams: scope.grams, controlledGrams: scope.controlledGrams, reason: scope.reason } };
+      }
+      const after = this.flightState(state.flight.id);
+      const view = flightView(after.flight, after, after.parcels);
+      const response = { flight: view, stamp };
+      const logged = this.database.prepare(`
+        INSERT INTO flight_events(request,digest,flight,version,role,action,stamp,response)
+        VALUES (?,?,?,?,?,?,?,?)
+      `).run(input.request, fingerprint, state.flight.id, state.version + 1,
+        input.role, input.action, stamp, JSON.stringify(response));
+      this.database.prepare('INSERT INTO flight_event_facts(seq,input) VALUES (?,?)')
+        .run(logged.lastInsertRowid, JSON.stringify(input.data));
+      this.database.exec('COMMIT');
+      return { ...response, replayed: false };
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  executeParcel(input) {
     const fingerprint = digest(input);
     this.database.exec('BEGIN IMMEDIATE');
     try {
@@ -136,29 +274,39 @@ export class Ledger {
       }
 
       const stamp = this.clock().toISOString();
-      const next = this.decide(row ? JSON.parse(row.json) : null, input, stamp);
-      const version = (row?.version ?? 0) + 1;
-      const record = summary(next, version);
-      this.database.prepare(`
-        INSERT INTO parcels(id,version,stage,waiting,flight,json) VALUES (?,?,?,?,?,?)
-        ON CONFLICT(id) DO UPDATE SET version=excluded.version, stage=excluded.stage,
-          waiting=excluded.waiting, flight=excluded.flight, json=excluded.json
-      `).run(next.id, version, next.stage, record.waiting, record.allocation, JSON.stringify(next));
-
-      if (input.action === 'dispatch') this.saveReceipt(next);
-      const response = { parcel: record, stamp };
-      const logged = this.database.prepare(`
-        INSERT INTO journal(request,digest,parcel,version,role,action,stamp,response)
-        VALUES (?,?,?,?,?,?,?,?)
-      `).run(input.request, fingerprint, next.id, version, input.role, input.action, stamp, JSON.stringify(response));
-      this.database.prepare('INSERT INTO event_facts(seq,input) VALUES (?,?)')
-        .run(logged.lastInsertRowid, JSON.stringify(input.data));
-      this.database.exec('COMMIT');
-      return { ...response, replayed: false };
+      const controls = flight => this.flightState(flight);
+      if (input.action === 'register') {
+        const next = this.decide(null, input, stamp, controls);
+        return this.persist(next, input, fingerprint, stamp, null, null);
+      }
+      const current = JSON.parse(row.json);
+      const next = this.decide(current, input, stamp, controls);
+      return this.persist(next, input, fingerprint, stamp, row, current);
     } catch (error) {
       this.database.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  persist(next, input, fingerprint, stamp, row, current) {
+    const version = (row?.version ?? 0) + 1;
+    const record = summary(next, version);
+    this.database.prepare(`
+      INSERT INTO parcels(id,version,stage,waiting,flight,json) VALUES (?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET version=excluded.version, stage=excluded.stage,
+        waiting=excluded.waiting, flight=excluded.flight, json=excluded.json
+    `).run(next.id, version, next.stage, record.waiting, record.allocation, JSON.stringify(next));
+
+    if (input.action === 'dispatch') this.saveReceipt(next);
+    const response = { parcel: record, stamp };
+    const logged = this.database.prepare(`
+      INSERT INTO journal(request,digest,parcel,version,role,action,stamp,response)
+      VALUES (?,?,?,?,?,?,?,?)
+    `).run(input.request, fingerprint, next.id, version, input.role, input.action, stamp, JSON.stringify(response));
+    this.database.prepare('INSERT INTO event_facts(seq,input) VALUES (?,?)')
+      .run(logged.lastInsertRowid, JSON.stringify(input.data));
+    this.database.exec('COMMIT');
+    return { ...response, replayed: false };
   }
 
   saveReceipt(parcel) {
@@ -226,7 +374,41 @@ export class Ledger {
   }
 
   flights() {
-    return flightCatalog.map(flight => ({ ...flight, ...flightUsage(this.flightParcels(flight.id)) }));
+    return flightCatalog.map(flight => {
+      const state = this.flightState(flight.id);
+      return flightView(state.flight, state, state.parcels);
+    });
+  }
+
+  flight(id) {
+    const flight = flightCatalog.find(candidate => candidate.id === code(id, '航班'));
+    if (!flight) throw notFound('航班');
+    const state = this.flightState(flight.id);
+    return flightView(state.flight, state, state.parcels);
+  }
+
+  flightHistory(id, before = Number.MAX_SAFE_INTEGER) {
+    const flight = flightById(id);
+    integer(before, '历史位置', 1, Number.MAX_SAFE_INTEGER);
+    const rows = this.database.prepare(`
+      SELECT seq,version,role,action,stamp FROM flight_events
+      WHERE flight=? AND seq<? ORDER BY seq DESC LIMIT 16
+    `).all(flight.id, before).map(row => ({ ...row }));
+    const events = rows.slice(0, 15);
+    return { events, next: rows.length > 15 ? events.at(-1).seq : null };
+  }
+
+  flightHistoryFact(id, sequence) {
+    const flight = flightById(id);
+    integer(sequence, '操作序号', 1, Number.MAX_SAFE_INTEGER);
+    const event = this.database.prepare(`
+      SELECT e.seq,e.role,e.action,e.stamp,e.version,e.response,f.input
+      FROM flight_events e JOIN flight_event_facts f ON f.seq=e.seq
+      WHERE e.flight=? AND e.seq=?
+    `).get(flight.id, sequence);
+    if (!event) throw notFound('操作依据');
+    const { input, response, ...metadata } = event;
+    return { ...metadata, evidence: JSON.parse(input), result: JSON.parse(response).flight };
   }
 
   receipt(rawId) {

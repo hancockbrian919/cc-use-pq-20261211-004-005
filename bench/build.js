@@ -14,6 +14,7 @@ export async function build(destination = resolve('dist')) {
       await bundle.write({
         dir,
         format: 'esm',
+        compact: true,
         entryFileNames: 'desk.js',
         chunkFileNames: '[name]-[hash].js',
         inlineDynamicImports: mode === 'single'

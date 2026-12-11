@@ -101,14 +101,20 @@ function render(parcel) {
 async function openPanel(key, parcel, detail, tabs, selected) {
   const turn = ++viewGeneration;
   for (const control of tabs.children) control.setAttribute('aria-pressed', String(control === selected));
-  detail.replaceChildren(node('p', '正在读取工位', 'note'));
+  if (!detail.childElementCount) detail.replaceChildren(node('p', '正在读取工位', 'note'));
   try {
     const panel = await panels[key][1]();
     if (turn !== viewGeneration) return;
     const allowed = () => turn === viewGeneration;
     const content = await panel.render(parcel, {
       request,
-      submit: (action, data) => submit(key, action, data, parcel, allowed)
+      submit: (action, data) => submit(key, action, data, parcel, allowed),
+      flightCommand: async (action, data, target) => {
+        const result = await postFlight(action, data, target);
+        await queue();
+        if (allowed() && activeParcel) await openPanel(key, activeParcel, detail, tabs, selected);
+        return result;
+      }
     });
     if (allowed()) detail.replaceChildren(content);
   } catch (error) {
@@ -129,11 +135,30 @@ function requestCode() {
   return 'UI-' + crypto.randomUUID().replaceAll('-', '').slice(0, 25).toUpperCase();
 }
 
+async function postFlight(action, data, target) {
+  const body = { flight: target.flight, version: target.version, role: 'ramp', action, data };
+  return request('/api/commands', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ request: requestCode(), ...body })
+  });
+}
+
 async function submit(role, action, data, parcel, allowed) {
   const body = { parcel: parcel.id, version: parcel.version, role, action, data };
   const fingerprint = JSON.stringify(body);
   const requestId = sessionCommand?.fingerprint === fingerprint ? sessionCommand.id : requestCode();
   sessionCommand = { id: requestId, fingerprint };
+  const refresh = async () => {
+    if (!allowed()) return;
+    await selectParcel(parcel.id);
+    if (activeParcel?.id !== parcel.id) return;
+    const now = activeParcel.allocation?.flight;
+    const moved = data?.flight && now && data.flight !== now;
+    workspace.prepend(node('p', moved
+      ? '该箱已改配至 ' + now + '，请按新航班交接。'
+      : '货箱已刷新，请看新版后重新办理。', 'danger'));
+  };
   try {
     await request('/api/commands', {
       method: 'POST',
@@ -141,12 +166,7 @@ async function submit(role, action, data, parcel, allowed) {
       body: JSON.stringify({ request: requestId, ...body })
     });
   } catch (error) {
-    if (error.code === 'STALE_VERSION' && allowed()) {
-      await selectParcel(parcel.id);
-      if (activeParcel?.id === parcel.id) {
-        workspace.prepend(node('p', '货箱已刷新，请看新版后重新办理。', 'danger'));
-      }
-    }
+    if (error.code === 'STALE_VERSION' || error.code === 'FLIGHT_MISMATCH') await refresh();
     throw error;
   }
   if (sessionCommand?.id === requestId) sessionCommand = undefined;

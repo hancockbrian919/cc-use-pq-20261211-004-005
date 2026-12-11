@@ -1,4 +1,5 @@
-import { actionForm, facts, node, resultChoices, reason } from '../components.js';
+import { node } from '../components.js';
+import { actionForm, facts, resultChoices, reason } from '../forms.js';
 
 export function render(parcel, context) {
   const panel = node('div');

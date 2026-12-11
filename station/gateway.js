@@ -67,10 +67,17 @@ async function api(ledger, request, response, url) {
   if (resource === 'parcels' && action === 'history' && item && /^\d+$/.test(item)) {
     return json(response, ledger.historyFact(key, Number(item)));
   }
+  if (resource === 'flights' && action === 'history' && item && /^\d+$/.test(item)) {
+    return json(response, ledger.flightHistoryFact(key, Number(item)));
+  }
   if (item !== undefined) throw notFound('查询');
   if (resource === 'parcels' && !action) return json(response, ledger.detail(key));
   if (resource === 'parcels' && action === 'history') {
     return json(response, ledger.history(key, number(searchParams, 'before')));
+  }
+  if (resource === 'flights' && !action) return json(response, ledger.flight(key));
+  if (resource === 'flights' && action === 'history') {
+    return json(response, ledger.flightHistory(key, number(searchParams, 'before')));
   }
   if (resource === 'receipts' && !action) return json(response, ledger.receipt(key));
   if (resource === 'flights' && action === 'receipts') return json(response, ledger.manifest(key, {

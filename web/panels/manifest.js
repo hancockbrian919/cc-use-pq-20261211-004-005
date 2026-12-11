@@ -1,5 +1,22 @@
-import { button, field, node } from '../components.js';
+import { button, node, request } from '../components.js';
+import { field } from '../forms.js';
 import { receiptView } from './ramp.js';
+import { adjustmentForm, retentionForm } from './capacity.js';
+
+function sendFlight(action, data, target) {
+  return request('/api/commands', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      request: 'FL-' + crypto.randomUUID().replaceAll('-', '').slice(0, 25).toUpperCase(),
+      role: 'ramp',
+      action,
+      data,
+      flight: target.flight,
+      version: target.version
+    })
+  });
+}
 
 export async function render(context) {
   const flights = await context.request('/api/flights');
@@ -18,6 +35,7 @@ export async function render(context) {
   notice.setAttribute('role', 'status');
   const preview = node('div', undefined, 'detail');
   preview.hidden = true;
+  const limits = node('div', undefined, 'detail');
   const select = choice.querySelector('select');
   let view = 0;
   let detailView = 0;
@@ -84,8 +102,26 @@ export async function render(context) {
     }
   }
 
-  select.addEventListener('change', () => show());
-  root.append(heading, selection, notice, list, next, first, preview);
+  async function submitFlight(action, data, target) {
+    await sendFlight(action, data, target);
+    const refreshed = await context.request('/api/flights');
+    flights.splice(0, flights.length, ...refreshed);
+    showLimits();
+    await show();
+  }
+
+  function showLimits() {
+    const active = flights.find(flight => flight.id === select.value);
+    limits.replaceChildren(adjustmentForm(active, submitFlight));
+    if (active.pendingTransfer) limits.append(retentionForm(active, submitFlight));
+  }
+
+  select.addEventListener('change', () => {
+    showLimits();
+    show();
+  });
+  root.append(heading, selection, notice, list, next, first, preview, limits);
+  showLimits();
   await show();
   return root;
 }

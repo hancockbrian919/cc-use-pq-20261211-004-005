@@ -17,20 +17,28 @@ const roleFor = {
   inspect: 'security',
   allocate: 'ramp',
   release: 'ramp',
-  dispatch: 'ramp'
+  transfer: 'ramp',
+  dispatch: 'ramp',
+  adjust: 'ramp',
+  retain: 'ramp'
 };
 
 export function operator(ledger, prefix = 'REQ') {
   let sequence = 0;
-  const command = (parcel, action, data, overrides = {}) => ({
-    parcel,
-    action,
-    data,
-    role: roleFor[action],
-    request: prefix + '-' + ++sequence,
-    version: action === 'register' ? 0 : ledger.detail(parcel).version,
-    ...overrides
-  });
+  const command = (parcel, action, data, overrides = {}) => {
+    const flightAction = action === 'adjust' || action === 'retain';
+    const base = flightAction
+      ? { flight: parcel, version: ledger.flight(parcel).version }
+      : { parcel, version: action === 'register' ? 0 : ledger.detail(parcel).version };
+    return {
+      ...base,
+      action,
+      data,
+      role: roleFor[action],
+      request: prefix + '-' + ++sequence,
+      ...overrides
+    };
+  };
   const submit = (...args) => ledger.execute(command(...args));
   const box = (id, data = demoData()) => submit(id, 'register', data);
   const scan = (id, grams = 2100, changes = {}) => submit(id, 'scan', {

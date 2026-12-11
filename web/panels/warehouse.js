@@ -1,4 +1,5 @@
-import { actionForm, facts, node } from '../components.js';
+import { node } from '../components.js';
+import { actionForm, facts } from '../forms.js';
 
 const seal = initial => ({ name: 'seal', label: '封签编码', initial });
 const items = initial => ({
